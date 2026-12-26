@@ -1,0 +1,374 @@
+#!/usr/bin/python3
+"""The window of nitro-fan. It reads what the service writes and changes things through the nitro-fan command."""
+import json
+import os
+import re
+import sys
+import time
+
+import gi
+
+gi.require_version("Gtk", "4.0")
+gi.require_version("Adw", "1")
+from gi.repository import Adw, Gio, GLib, Gtk  # noqa: E402
+
+STATUS = "/run/nitro-fan/status.json"
+CONF = "/etc/nitro-fan.conf"
+MODES = [
+    ("fixed", "Fixed", "The speed you set below"),
+    ("curve", "Curve", "Faster as it gets warmer"),
+    ("off", "Off", "Both fans still"),
+    ("auto", "Acer", "Acer's own curve"),
+]
+
+
+COLD, HOT = 30, 100  # the graph's temperatures
+FULL_POINTS = 16  # as many as the service takes
+
+
+def parse_curve(text):
+    """[(temperature, percent), ...] by the service's own rules, or None when it would refuse it."""
+    points = []
+    if not re.fullmatch(r"[\s,]*(\d+:\s*\d+([\s,]+|$))+", text):
+        return None
+    for t, p in re.findall(r"(\d+):\s*(\d+)", text):
+        t, p = int(t), int(p)
+        if t > 100 or p > 100 or (points and (t <= points[-1][0] or p < points[-1][1])):
+            return None
+        points.append((t, p))
+    return points if len(points) <= FULL_POINTS else None
+
+
+def read_status():
+    try:
+        if time.time() - os.stat(STATUS).st_mtime > 5:  # left behind by a service that is gone
+            return None
+        with open(STATUS) as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return None
+
+
+def read_conf():
+    conf = {"mode": "curve", "cpu": "10", "gpu": "10", "cpu_curve": "60:10 70:25 80:50 90:100", "gpu_curve": "60:10 70:25 80:50 90:100"}
+    try:
+        with open(CONF) as f:
+            for line in f:
+                key, eq, value = line.split("#")[0].partition("=")
+                if eq:
+                    conf[key.strip()] = value.strip()
+    except OSError:
+        pass
+    return conf
+
+
+class Curve(Gtk.DrawingArea):
+    """One fan's curve: drag a point, click beside the line for a new one, right-click to remove one."""
+
+    LEFT, RIGHT, TOP, BOTTOM = 40, 12, 12, 24
+
+    def __init__(self, changed):
+        super().__init__(content_height=170, hexpand=True, margin_top=6, margin_bottom=6)
+        self.points = [(60, 10)]
+        self.source = "60:10"  # as the settings have it, sent back untouched until somebody edits this curve
+        self.changed = changed
+        self.held = None
+        self.now = None
+        self.set_draw_func(self.draw)
+        drag = Gtk.GestureDrag()
+        drag.connect("drag-begin", self.on_begin)
+        drag.connect("drag-update", self.on_move)
+        drag.connect("drag-end", self.on_end)
+        self.add_controller(drag)
+        right = Gtk.GestureClick(button=3)
+        right.connect("pressed", self.on_remove)
+        self.add_controller(right)
+
+    def place(self, t, p):
+        w = self.get_width() - self.LEFT - self.RIGHT
+        h = self.get_height() - self.TOP - self.BOTTOM
+        return self.LEFT + (min(max(t, COLD), HOT) - COLD) * w / (HOT - COLD), self.TOP + (100 - p) * h / 100
+
+    def value(self, x, y):
+        w = max(1, self.get_width() - self.LEFT - self.RIGHT)
+        h = max(1, self.get_height() - self.TOP - self.BOTTOM)
+        t = round(COLD + (x - self.LEFT) * (HOT - COLD) / w)
+        p = round(100 - (y - self.TOP) * 100 / h)
+        p = 0 if p < 5 else max(10, min(100, p))  # the fans don't turn slower than 10 %
+        return min(max(t, COLD), HOT), p
+
+    def near(self, x, y):
+        def distance(i):
+            px, py = self.place(*self.points[i])
+            return (px - x) ** 2 + (py - y) ** 2
+        best = min(range(len(self.points)), key=distance)
+        return best if distance(best) < 18 ** 2 else None
+
+    def on_begin(self, _gesture, x, y):
+        self.before = list(self.points)
+        self.held = self.near(x, y)
+        if self.held is None and len(self.points) < FULL_POINTS:
+            t, p = self.value(x, y)
+            if all(t != point[0] for point in self.points):
+                self.points = sorted(self.points + [(t, p)])
+                self.held = self.points.index((t, p))
+                self.move(x, y)
+
+    def on_move(self, gesture, dx, dy):
+        _ok, x, y = gesture.get_start_point()
+        self.move(x + dx, y + dy)
+
+    def move(self, x, y):
+        if self.held is None:
+            return
+        t, p = self.value(x, y)
+        i, points = self.held, self.points
+        if i > 0:  # never past its neighbours: warmer is never slower
+            t, p = max(t, points[i - 1][0] + 1), max(p, points[i - 1][1])
+        if i < len(points) - 1:
+            t, p = min(t, points[i + 1][0] - 1), min(p, points[i + 1][1])
+        points[i] = (t, p)
+        self.queue_draw()
+
+    def on_end(self, *_):
+        held, self.held = self.held, None
+        self.queue_draw()
+        if held is not None and self.points != self.before:
+            self.edited()
+
+    def on_remove(self, _gesture, _n, x, y):
+        i = self.near(x, y)
+        if i is not None and len(self.points) > 1:
+            del self.points[i]
+            self.queue_draw()
+            self.edited()
+
+    def edited(self):
+        self.source = " ".join(f"{t}:{p}" for t, p in self.points)
+        self.changed()
+
+    def draw(self, _area, cr, width, height):
+        color = self.get_color()
+
+        def ink(alpha):
+            cr.set_source_rgba(color.red, color.green, color.blue, alpha)
+
+        cr.set_font_size(10)
+        cr.set_line_width(1)
+        for p in (0, 50, 100):
+            y = self.place(COLD, p)[1]
+            ink(0.12)
+            cr.move_to(self.LEFT, y)
+            cr.line_to(width - self.RIGHT, y)
+            cr.stroke()
+            ink(0.6)
+            cr.move_to(4, y + 4)
+            cr.show_text(f"{p} %")
+        for t in range(40, HOT + 1, 20):
+            ink(0.6)
+            cr.move_to(min(self.place(t, 0)[0] - 12, width - 36), height - 6)
+            cr.show_text(f"{t} °C")
+        if self.now is not None:
+            x = self.place(self.now, 0)[0]
+            ink(0.3)
+            cr.set_dash([3, 3])
+            cr.move_to(x, self.TOP)
+            cr.line_to(x, height - self.BOTTOM)
+            cr.stroke()
+            cr.set_dash([])
+        cr.set_source_rgb(0.9, 0.38, 0)
+        cr.set_line_width(2)
+        cr.move_to(self.LEFT, self.place(COLD, self.points[0][1])[1])
+        for point in self.points:
+            cr.line_to(*self.place(*point))
+        cr.line_to(width - self.RIGHT, self.place(HOT, self.points[-1][1])[1])
+        cr.stroke()
+        for point in self.points:
+            x, y = self.place(*point)
+            cr.arc(x, y, 5, 0, 6.2832)
+            cr.fill()
+        if self.held is not None:
+            t, p = self.points[self.held]
+            x, y = self.place(t, p)
+            ink(1)
+            cr.move_to(min(x + 8, width - 70), max(y - 8, 12))
+            cr.show_text(f"{t} °C: {p} %")
+
+
+class Window(Adw.ApplicationWindow):
+    def __init__(self, app):
+        super().__init__(application=app, title="Nitro Fan", default_width=440, default_height=720)
+        self.busy = False
+        self.timer = 0
+        self.running = False
+        self.waiting = None
+        view = Adw.ToolbarView()
+        view.add_top_bar(Adw.HeaderBar())
+        self.toasts = Adw.ToastOverlay()
+        self.toasts.set_child(view)
+        self.set_content(self.toasts)
+        page = Adw.PreferencesPage()
+        view.set_content(page)
+
+        now = Adw.PreferencesGroup()
+        self.rows = {}
+        for key, title in (("cpu", "Processor"), ("gpu", "Graphics card")):
+            row = Adw.ActionRow(title=title)
+            speed = Gtk.Label(css_classes=["title-3", "numeric"])
+            row.add_suffix(speed)
+            now.add(row)
+            self.rows[key] = (row, speed)
+        page.add(now)
+
+        modes = Adw.PreferencesGroup(title="Fans")
+        self.checks = {}
+        first = None
+        for mode, title, subtitle in MODES:
+            row = Adw.ActionRow(title=title, subtitle=subtitle)
+            check = Gtk.CheckButton(valign=Gtk.Align.CENTER, group=first)
+            first = first or check
+            check.connect("toggled", self.on_mode, mode)
+            row.add_prefix(check)
+            row.set_activatable_widget(check)
+            modes.add(row)
+            self.checks[mode] = check
+        page.add(modes)
+
+        self.speed_group = Adw.PreferencesGroup(title="Fixed speed")
+        self.scales = {}
+        for key, title in (("cpu", "Processor"), ("gpu", "Graphics card")):
+            row = Adw.ActionRow(title=title)
+            scale = Gtk.Scale.new_with_range(Gtk.Orientation.HORIZONTAL, 10, 100, 5)
+            scale.set_size_request(220, -1)
+            scale.set_draw_value(True)
+            scale.set_value_pos(Gtk.PositionType.RIGHT)
+            scale.set_format_value_func(lambda _s, v: f"{v:.0f} %")
+            scale.connect("value-changed", self.on_scale)
+            row.add_suffix(scale)
+            self.speed_group.add(row)
+            self.scales[key] = scale
+        page.add(self.speed_group)
+
+        self.curve_group = Adw.PreferencesGroup(
+            title="Curve", description="Drag a point. Click beside the line for a new one, right-click to remove one.")
+        self.curves = {}
+        for key, title in (("cpu", "Processor"), ("gpu", "Graphics card")):
+            box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, margin_start=12, margin_end=12, margin_top=8)
+            box.append(Gtk.Label(label=title, xalign=0))
+            curve = Curve(self.set_curves)
+            box.append(curve)
+            self.curve_group.add(Adw.PreferencesRow(child=box, activatable=False, title=title))
+            self.curves[key] = curve
+        page.add(self.curve_group)
+
+        self.load()
+        self.tick()
+        GLib.timeout_add_seconds(1, self.tick)
+
+    def load(self):
+        """Shows what the settings file says, without changing anything."""
+        self.busy = True
+        conf = read_conf()
+        mode = conf["mode"] if conf["mode"] in self.checks else "curve"
+        self.checks[mode].set_active(True)
+        for key, scale in self.scales.items():
+            if self.timer:
+                break  # one was just moved and is about to be sent
+            number = re.match(r"\d+", conf[key])
+            scale.set_value(int(number[0]) if number else 10)
+        for key, curve in self.curves.items():
+            points = parse_curve(conf[key + "_curve"])
+            if curve.held is None:
+                curve.source = conf[key + "_curve"]
+                curve.points = points or curve.points
+                curve.queue_draw()
+        self.show_for(mode)
+        self.busy = False
+
+    def show_for(self, mode):
+        self.speed_group.set_visible(mode == "fixed")
+        self.curve_group.set_visible(mode == "curve")
+
+    def tick(self):
+        state = read_status()
+        for key, (row, speed) in self.rows.items():
+            self.curves[key].now = state[key]["temp"] if state else None
+            self.curves[key].queue_draw()
+            if state:
+                row.set_subtitle(f"{state[key]['temp']} °C")
+                speed.set_label(f"{state[key]['rpm']:,} RPM" if state[key]["rpm"] else "still")
+            else:
+                row.set_subtitle("The service isn't running: sudo systemctl enable --now nitro-fan")
+                speed.set_label("")
+        if state and state["rescued"]:
+            self.rows["cpu"][0].set_subtitle(f"{state['cpu']['temp']} °C, too hot: Acer's curve has the fans")
+        return True
+
+    def run(self, *args):
+        """Root writes the settings; polkit asks for the password."""
+        if self.running:  # one at a time and in order; of those waiting only the last one counts
+            self.waiting = args
+            return
+
+        def done(process, result):
+            self.running = False
+            _ok, _out, err = process.communicate_utf8_finish(result)
+            if process.get_exit_status() in (126, 127):  # pkexec's own: no password, or nobody to ask for it
+                self.toasts.add_toast(Adw.Toast(title="Not allowed, nothing changed"))
+            elif process.get_exit_status():
+                self.toasts.add_toast(Adw.Toast(title=((err or "").strip().splitlines() or ["Nothing changed"])[-1]))
+            if self.waiting:
+                args, self.waiting = self.waiting, None
+                self.run(*args)
+            else:
+                self.load()
+
+        try:
+            process = Gio.Subprocess.new(["pkexec", COMMAND, *args], Gio.SubprocessFlags.STDERR_PIPE)
+        except GLib.Error as error:
+            self.toasts.add_toast(Adw.Toast(title=f"Nothing changed. {error.message}"))
+            self.load()
+            return
+        self.running = True
+        process.communicate_utf8_async(None, None, done)
+
+    def on_mode(self, check, mode):
+        if self.busy or not check.get_active():
+            return
+        if self.timer:  # a slider moved just before doesn't undo this choice
+            GLib.source_remove(self.timer)
+            self.timer = 0
+        self.show_for(mode)
+        if mode == "fixed":
+            self.set_speeds()
+        else:
+            self.run(mode)
+
+    def on_scale(self, _scale):
+        if self.busy:
+            return
+        if self.timer:
+            GLib.source_remove(self.timer)
+        self.timer = GLib.timeout_add(600, self.set_speeds)  # when the slider has come to rest
+
+    def set_speeds(self):
+        self.timer = 0
+        self.run("set", *(f"{scale.get_value():.0f}" for scale in self.scales.values()))
+        return False
+
+    def set_curves(self):
+        self.run("curve", self.curves["cpu"].source, self.curves["gpu"].source)
+
+
+def command():
+    for path in ("@PREFIX@/sbin/nitro-fan", "/usr/local/sbin/nitro-fan", "/usr/sbin/nitro-fan", "/usr/bin/nitro-fan"):
+        if Gio.File.new_for_path(path).query_exists():
+            return path
+    sys.exit("nitro-fan isn't installed")
+
+
+if __name__ == "__main__":
+    COMMAND = command()
+    app = Adw.Application(application_id="io.github.nitrofan")
+    app.connect("activate", lambda a: (a.get_active_window() or Window(a)).present())
+    sys.exit(app.run(sys.argv))

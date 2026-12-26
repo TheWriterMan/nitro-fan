@@ -1,0 +1,21 @@
+[Unit]
+Description=Fan control for the Acer Nitro 5 AN515-52
+Documentation=file:/etc/nitro-fan.conf
+# Early, because the chip runs its own curve until this starts.
+DefaultDependencies=no
+After=systemd-remount-fs.service
+RequiresMountsFor=@PREFIX@/sbin /etc /run
+StartLimitIntervalSec=0
+
+[Service]
+ExecStart=@PREFIX@/sbin/nitro-fan daemon
+ExecReload=/bin/kill -HUP $MAINPID
+Restart=always
+RestartSec=1
+# Another laptop, or Secure Boot is on
+RestartPreventExitStatus=3
+OOMScoreAdjust=-1000
+Nice=-5
+
+[Install]
+WantedBy=sysinit.target

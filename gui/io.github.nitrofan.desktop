@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Nitro Fan
+Comment=Fan control for the Acer Nitro 5 AN515-52
+Exec=nitro-fan-gui
+Icon=preferences-system-symbolic
+Categories=System;Settings;HardwareSettings;
+Terminal=false
