@@ -15,6 +15,7 @@ test: nitro-fan
 	$(CC) -g -fsanitize=address,undefined $(WARN) -pthread -o test-run tests/test.c
 	ASAN_OPTIONS=detect_leaks=0 ./test-run
 	python3 tests/test_gui.py
+	sh tests/test_early.sh
 
 # The program is replaced by a rename, because a running one can't be written to. Your settings are never overwritten.
 install: nitro-fan

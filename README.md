@@ -34,7 +34,7 @@ Two optional parts:
 
 - `sudo make install-gui`: the window. It needs GTK 4.10 and libadwaita 1.4 for Python, and `pkexec`
   (Ubuntu 24.04 and later: `sudo apt install python3-gi-cairo gir1.2-gtk-4.0 gir1.2-adw-1 pkexec`).
-- `sudo make install-early`, on systems with dracut: sets the fans a few seconds after the power button. The early boot image keeps its own copy of the
+- `sudo make install-early`, on systems with dracut: sets the fans about 4 seconds earlier at every start. The early boot image keeps its own copy of the
   settings, so run it again after changing them.
 
 Don't run it beside another fan tool: they would write to the same place in the chip at the same time.
@@ -77,8 +77,14 @@ starting temperature:
 
 ## What it can't do
 
-- For the first few seconds after the power button, and for about two seconds after waking, the chip runs the fans itself. No way around that was found.
+- Until Linux is there, the chip runs the fans itself. On our laptop that is the first 8 seconds after the power button with `install-early`, about 12
+  without it, and up to 7 seconds after waking from sleep. After a restart the fans were at about 2,700 RPM until then. No way around that was found.
 - It doesn't touch keyboard lights, power profiles or the battery limit.
+
+## Tested
+
+On one AN515-52 with Ubuntu 26.04: sleep, restart, and a full power-off. The service had the fans back on its curve each time. Not tested: whether the fans
+stand still while the laptop is off.
 
 ## Development
 
